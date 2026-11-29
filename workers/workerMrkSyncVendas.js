@@ -70,7 +70,7 @@ async function processarLoja(conn, loja, inicio, fim) {
         }
     }
     const r = await gravarVendas(conn, loja, sync, inicio, fim);
-    log(`✅ ${loja.nome} ${inicio}${inicio === fim ? '' : ` a ${fim}`}: ${r.caixa} contas, ${r.itens} itens, ${r.pagamentos} pagamentos (removidos: ${r.caixa_removidas} contas, ${r.itens_removidos} itens); ${sync.ignoradas.semNota.length} sem NFC-e`, ORIGEM);
+    log(`✅ ${loja.nome} ${inicio}${inicio === fim ? '' : ` a ${fim}`}: ${r.caixa} contas, ${r.itens} itens, ${r.adicionais} adicionais, ${r.pagamentos} pagamentos (removidos: ${r.caixa_removidas} contas, ${r.itens_removidos} itens); ${sync.ignoradas.semNota.length} sem NFC-e`, ORIGEM);
     return { ...r, sem_nota: sync.ignoradas.semNota.length };
 }
 

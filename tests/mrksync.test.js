@@ -113,6 +113,46 @@ test('itens: vêm dos itens da NFC-e, com a taxa de serviço como produto 9000',
     assert.equal(servico.valorUnitarioLiquido, 0.99);
 });
 
+test('adicionais: o produto do carrossel (TBKIT_DET com ADIC) vira linha do sales com valor 0', () => {
+    // Conta 85112 de 23/11: CHICKENLICIOUS (5005) a R$ 53,80 com o AD FRANGO (3011) somado; só a TBKIT_DET tem o 3011.
+    const r = montarVendas({
+        unidade,
+        ...replica,
+        produtos: [...replica.produtos, { CODIGO: 3011, NOME: 'AD FRANGO', CATEG: 30, UND: 'UND' }],
+        categorias: [...replica.categorias, { CODIGO: 30, NOME: 'ADICIONAIS' }],
+        kits: [
+            { NUM_CONTROLE: 84300, SEQUENCIAL: 1, CATEG: 30, CODIGO: 3011, QUANT: 1, SEQ: 1, ADIC: 'S' },
+            // componente de kit/combo (sem ADIC): já é baixado pela ficha do combo
+            { NUM_CONTROLE: 84300, SEQUENCIAL: 1, CATEG: 11, CODIGO: 1101, QUANT: 1, SEQ: 1, ADIC: 'N' },
+            // adicional de item cancelado (CANCELA=1) e de item com STATUS 1: não consomem
+            { NUM_CONTROLE: 84300, SEQUENCIAL: 2, CATEG: 30, CODIGO: 3011, QUANT: 1, SEQ: 1, ADIC: 'S' },
+            { NUM_CONTROLE: 84300, SEQUENCIAL: 3, CATEG: 30, CODIGO: 3011, QUANT: 1, SEQ: 1, ADIC: 'S' },
+            // conta sem NFC-e: fica de fora, como os itens dela
+            { NUM_CONTROLE: 84319, SEQUENCIAL: 1, CATEG: 30, CODIGO: 3011, QUANT: 1, SEQ: 1, ADIC: 'S' },
+        ],
+    });
+    assert.equal(r.vendas.length, 3); // os itens da NFC-e não mudam (o comparador com a API segue igual)
+    assert.equal(r.adicionais.length, 1);
+    const ad = r.adicionais[0];
+    assert.equal(ad.idItemVenda, '264596AD84300.1.30.3011.1');
+    assert.equal(ad.codMaterial, 3011);
+    assert.equal(ad.idMaterial, 3011);
+    assert.equal(ad.quantidade, 1);
+    assert.equal(ad.valorBruto, 0);
+    assert.equal(ad.valorLiquido, 0);
+    assert.equal(ad.descricao, 'AD FRANGO');
+    assert.equal(ad.grupo__descricao, 'ADICIONAIS');
+    assert.equal(ad.unidade, 'UND');
+    assert.equal(ad.__nfNumeroC, 80160);
+    assert.equal(ad.dtLancamento, '2026-11-15 00:00:00');
+    assert.equal(ad.modoVenda, 'DELIVERY');
+});
+
+test('adicionais: sem a réplica da TBKIT_DET, nada muda', () => {
+    const r = montarVendas({ unidade, ...replica });
+    assert.deepEqual(r.adicionais, []);
+});
+
 test('pagamentos: todas as contas fechadas, sem a linha negativa, com o código do meio da nuvem do Menew', () => {
     const r = montarVendas({ unidade, ...replica });
     assert.deepEqual(r.pagamentos.map((p) => `${p.num_pedido}/${p.seq_pedido}`), ['84254/1', '84300/1', '84319/1']);
@@ -258,6 +298,23 @@ test('gravar: atualiza pelas chaves da API e apaga só o que sumiu da réplica',
     assert.doesNotMatch(insCaixa.sql.split('ON DUPLICATE KEY UPDATE')[1], /`id` =|`lojaId` =|`num_controle` =/);
     const insPag = sqls.find((x) => x.sql.startsWith('INSERT INTO api_pagamentos'));
     assert.equal(insPag.params.length, 3 * 29);
+});
+
+test('gravar: adicionais entram no sales e não são apagados como sobra', async () => {
+    const { gravarVendas, COLUNAS_ITEM } = require('../mrksync/gravar');
+    const sync = montarVendas({
+        unidade,
+        ...replica,
+        kits: [{ NUM_CONTROLE: 84300, SEQUENCIAL: 1, CATEG: 30, CODIGO: 3011, QUANT: 1, SEQ: 1, ADIC: 'S' }],
+    });
+    const conn = conexaoFalsa({ caixaNoBanco: [], itensNoBanco: ['264596AD84300.1.30.3011.1', '264596AD84300.9.30.3011.1'] });
+    const r = await gravarVendas(conn, unidade, sync, '2026-11-15', '2026-11-15');
+    assert.equal(r.adicionais, 1);
+    const sqls = conn.log.filter((x) => typeof x === 'object');
+    assert.deepEqual(sqls.find((x) => x.sql.startsWith('DELETE FROM sales')).params, ['264596AD84300.9.30.3011.1']);
+    const insSales = sqls.find((x) => x.sql.startsWith('INSERT INTO sales'));
+    assert.equal(insSales.params.length, 4 * COLUNAS_ITEM.length);
+    assert.ok(insSales.params.includes('264596AD84300.1.30.3011.1'));
 });
 
 test('gravar: erro no meio desfaz tudo', async () => {

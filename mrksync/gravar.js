@@ -60,11 +60,11 @@ async function apagarForaDe(conn, sqlSelecionar, params, campoChave, manter, sql
 /**
  * @param {object} conn  conexão mysql2 (promise) com permissão de escrita
  * @param {{id:number, custom_code:string}} un
- * @param {{caixa:object[], vendas:object[], pagamentos:object[]}} sync  saída de montarVendas para [inicio, fim]
+ * @param {{caixa:object[], vendas:object[], adicionais?:object[], pagamentos:object[]}} sync  saída de montarVendas para [inicio, fim]
  */
 async function gravarVendas(conn, un, sync, inicio, fim) {
     const cod = String(un.custom_code);
-    const resultado = { caixa: sync.caixa.length, itens: sync.vendas.length, pagamentos: sync.pagamentos.length, caixa_removidas: 0, itens_removidos: 0, pagamentos_substituidos: 0 };
+    const resultado = { caixa: sync.caixa.length, itens: sync.vendas.length, adicionais: (sync.adicionais || []).length, pagamentos: sync.pagamentos.length, caixa_removidas: 0, itens_removidos: 0, pagamentos_substituidos: 0 };
 
     await conn.beginTransaction();
     try {
@@ -80,8 +80,9 @@ async function gravarVendas(conn, un, sync, inicio, fim) {
         );
         await upsert(conn, 'movimento_caixa', COLUNAS_CAIXA, sync.caixa, ['id', 'num_controle', 'lojaId']);
 
-        // Itens: chave idItemVenda
-        const ids = new Set(sync.vendas.map((v) => String(v.idItemVenda)));
+        // Itens: chave idItemVenda. Os adicionais (valor 0, só para a baixa do estoque) entram junto.
+        const itens = [...sync.vendas, ...(sync.adicionais || [])];
+        const ids = new Set(itens.map((v) => String(v.idItemVenda)));
         resultado.itens_removidos = await apagarForaDe(
             conn,
             'SELECT idItemVenda FROM sales WHERE system_unit_id = ? AND dtLancamento BETWEEN ? AND ?',
@@ -90,7 +91,7 @@ async function gravarVendas(conn, un, sync, inicio, fim) {
             ids,
             'DELETE FROM sales WHERE system_unit_id = ' + Number(un.id) + ' AND idItemVenda IN (?)'
         );
-        await upsert(conn, 'sales', COLUNAS_ITEM, sync.vendas, ['idItemVenda'], '`updated_at` = NOW()');
+        await upsert(conn, 'sales', COLUNAS_ITEM, itens, ['idItemVenda'], '`updated_at` = NOW()');
 
         // Pagamentos: sem chave natural (uuid novo a cada gravação), como o job da API faz: apaga o período e insere.
         const [del] = await conn.query('DELETE FROM api_pagamentos WHERE system_unit_id = ? AND data_contabil BETWEEN ? AND ?', [un.id, inicio, fim]);

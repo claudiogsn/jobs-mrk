@@ -44,6 +44,18 @@ async function temIndice(conn) {
     return comIndice;
 }
 
+let comKit = null;
+/** A réplica da TBKIT_DET (migration 000036 do mrk-core) já existe? Enquanto não, não há adicionais. */
+async function temTabelaKit(conn) {
+    if (comKit) return true;
+    const [rows] = await conn.query(
+        `SELECT COUNT(*) AS n FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'integracao_menew_tbkit_det'`
+    );
+    comKit = Number(rows[0].n) > 0;
+    return comKit;
+}
+
 /** Linhas cuja coluna está numa lista, em lotes (IN com muitos valores). */
 async function linhasEm(conn, tabela, unitId, coluna, valores) {
     const out = [];
@@ -89,13 +101,18 @@ async function lerReplica(conn, unitId, inicio, fim) {
         itensNota = itensNota.filter((i) => set.has(Number(i.NUMERO_NFC)));
     }
 
+    // Adicionais escolhidos dentro do item (MRK-000193). A tabela só existe com a migration 000036 do mrk-core.
+    const kits = (await temTabelaKit(conn)) && contasSet.size
+        ? await linhasEm(conn, 'tbkit_det', unitId, 'replica_num_controle', [...contasSet].map(String))
+        : [];
+
     const operadores = await linhas(conn, 'tbope', unitId);
     const produtos = await linhas(conn, 'tbprod', unitId);
     const categorias = await linhas(conn, 'tbcateg', unitId);
     const formas = await linhas(conn, 'tbforma', unitId);
     const [meios] = await conn.query('SELECT id_externo, codigo, nome, taxa_comissao FROM meios_pagamento WHERE system_unit_id = ?', [unitId]);
 
-    return { contas, itens, pagamentos, notas, itensNota, operadores, produtos, categorias, formas, meios };
+    return { contas, itens, pagamentos, notas, itensNota, kits, operadores, produtos, categorias, formas, meios };
 }
 
 /** O que a API do Menew gravou em [inicio, fim] para a loja. */

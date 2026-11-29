@@ -6,6 +6,11 @@
 // contas fechadas, com ou sem nota, menos as linhas negativas (troco lançado como pagamento). Regras conferidas
 // conta a conta contra a API na RED Burger - Barra, de 1 a 22/11/2026: ver docs/mrksync-vendas.md.
 //
+// Adicionais (MRK-000193): o adicional escolhido dentro do item (carrossel) não sai na NFC-e nem na TBDETCONTA; o PDV
+// soma o preço dele ao item e grava o produto só na TBKIT_DET, com a marca ADIC. Para a baixa de estoque contar o
+// insumo, cada adicional vira uma linha própria do sales com valor 0 (o valor já está no item, e o faturamento não
+// conta duas vezes). Saem em `adicionais`, separados de `vendas`, para o comparador com a API seguir igual.
+//
 // Funções puras: recebem as linhas já lidas e não tocam no banco.
 
 const num = (v) => {
@@ -29,6 +34,9 @@ const hhmm = (v) => {
     const s = (texto(v) || '').replace(':', '').padStart(4, '0');
     return /^\d{4}$/.test(s) ? `${s.slice(0, 2)}:${s.slice(2)}` : null;
 };
+
+/** Linha da TBKIT_DET que é adicional (ADIC = 'S'). As outras são componentes de kit/combo, já baixados pela ficha. */
+const ehAdicional = (k) => ['S', 'T', '1'].includes((texto(k.ADIC) || '').trim().toUpperCase());
 
 const MODOS = { BALCAO: 1, DELIVERY: 2, SALAO: 3 };
 
@@ -80,6 +88,7 @@ function agrupar(linhas, chave) {
  * @param {object[]} p.produtos    TBPROD
  * @param {object[]} p.categorias  TBCATEG
  * @param {object[]} p.formas      TBFORMA
+ * @param {object[]} [p.kits]      TBKIT_DET (adicionais escolhidos dentro do item da conta)
  * @param {object[]} p.meios       meios_pagamento da loja (id_externo, nome, taxa_comissao)
  */
 function montarVendas(p) {
@@ -94,9 +103,11 @@ function montarVendas(p) {
     const categoria = new Map((p.categorias || []).map((x) => [num(x.CODIGO), texto(x.NOME)]));
     const forma = new Map((p.formas || []).map((f) => [num(f.NUMERO), f]));
     const meio = new Map((p.meios || []).map((m) => [num(m.id_externo), m]));
+    const kitsPorItem = agrupar((p.kits || []).filter(ehAdicional), (k) => `${num(k.NUM_CONTROLE)}|${num(k.SEQUENCIAL)}`);
 
     const caixa = [];
     const vendas = [];
+    const adicionais = [];
     const pagamentos = [];
     const ignoradas = { semNota: [], naoFechadas: 0 };
 
@@ -229,9 +240,41 @@ function montarVendas(p) {
                 });
             }
         }
+
+        // Adicionais dos itens válidos da conta (item cancelado não consome o adicional).
+        for (const d of itens) {
+            if (num(d.CANCELA) !== 0) continue;
+            for (const k of kitsPorItem.get(`${nc}|${num(d.SEQUENCIAL)}`) || []) {
+                const codProd = num(k.CODIGO);
+                const pr = produto.get(codProd);
+                const categ = pr ? num(pr.CATEG) : null;
+                adicionais.push({
+                    idItemVenda: `${cod}AD${nc}.${num(d.SEQUENCIAL)}.${num(k.CATEG)}.${codProd}.${num(k.SEQ) || 1}`,
+                    valorBruto: 0,
+                    valorUnitario: 0,
+                    valorUnitarioLiquido: 0,
+                    valorLiquido: 0,
+                    modoVenda: modo,
+                    idModoVenda: MODOS[modo],
+                    quantidade: Math.trunc((num(k.QUANT) || 1) * (num(d.QUANT) || 1)),
+                    dtLancamento: `${dataContabil} 00:00:00`,
+                    unidade: (pr && texto(pr.UND)) || null,
+                    lojaId: p.unidade.id,
+                    idMaterial: codProd,
+                    codMaterial: codProd,
+                    descricao: (pr && texto(pr.NOME)) || `ADICIONAL ${codProd}`,
+                    grupo__idGrupo: categ,
+                    grupo__codigo: categ,
+                    grupo__descricao: categ != null ? categoria.get(categ) || null : null,
+                    __nfNumeroC: nf,
+                    custom_code: cod,
+                    system_unit_id: p.unidade.id,
+                });
+            }
+        }
     }
 
-    return { caixa, vendas, pagamentos, ignoradas };
+    return { caixa, vendas, adicionais, pagamentos, ignoradas };
 }
 
-module.exports = { montarVendas, modoVenda, operacaoId, classificarMeio, trunc2, hhmm, diaBr };
+module.exports = { montarVendas, ehAdicional, modoVenda, operacaoId, classificarMeio, trunc2, hhmm, diaBr };
