@@ -148,6 +148,47 @@ test('adicionais: o produto do carrossel (TBKIT_DET com ADIC) vira linha do sale
     assert.equal(ad.modoVenda, 'DELIVERY');
 });
 
+test('adicionais: com ADIC vazio (PDV da Barra) vale a categoria ADICIONAIS do produto', () => {
+    const kit = (CODIGO, QUANT, extra = {}) => ({ NUM_CONTROLE: 84300, SEQUENCIAL: 1, CATEG: 1, CODIGO, QUANT, SEQ: 1, ADIC: null, ...extra });
+    const r = montarVendas({
+        unidade,
+        ...replica,
+        produtos: [
+            ...replica.produtos,
+            { CODIGO: 3011, NOME: 'AD FRANGO XXX', CATEG: 24, UND: 'UND' },
+            { CODIGO: 3022, NOME: 'AD QUEIJO CHEDDAR XXX', CATEG: 24, UND: 'UND' },
+            { CODIGO: 3023, NOME: 'AD PICLES XXX', CATEG: 24, UND: 'UND' },
+            { CODIGO: 3002, NOME: 'AD BBQ XXX', CATEG: 24, UND: 'UND' },
+            { CODIGO: 8003, NOME: 'AO PONTO', CATEG: 43, UND: 'UND' },
+            { CODIGO: 4500, NOME: 'ARROZ', CATEG: 45, UND: 'UND' },
+        ],
+        categorias: [
+            ...replica.categorias,
+            { CODIGO: 24, NOME: 'ADICIONAIS ' },
+            { CODIGO: 43, NOME: 'PONTO DA CARNE' },
+            { CODIGO: 45, NOME: 'ALMOCO ACOMP.' },
+        ],
+        kits: [
+            kit(3011, 1),
+            kit(3022, 2, { ADIC: '' }), // dois adicionais no mesmo item
+            kit(3023, 0), // desfeito
+            kit(3023, null, { SEQ: 2 }),
+            kit(3002, 1, { ADIC: 'N' }), // a marca do PDV vale mais que a categoria
+            kit(8003, 1),
+            kit(4500, 1),
+            kit(9999, 1), // produto fora do cadastro
+            kit(3011, 1, { SEQUENCIAL: 2 }), // item cancelado
+        ],
+    });
+    assert.deepEqual(r.adicionais.map((a) => [a.codMaterial, a.quantidade, a.valorBruto]), [[3011, 1, 0], [3022, 2, 0]]);
+    assert.equal(r.vendas.length, 3);
+});
+
+test('adicionais: QUANT 0 não vira 1, mesmo com a marca ADIC', () => {
+    const r = montarVendas({ unidade, ...replica, kits: [{ NUM_CONTROLE: 84300, SEQUENCIAL: 1, CATEG: 30, CODIGO: 3011, QUANT: 0, SEQ: 1, ADIC: 'S' }] });
+    assert.deepEqual(r.adicionais, []);
+});
+
 test('adicionais: sem a réplica da TBKIT_DET, nada muda', () => {
     const r = montarVendas({ unidade, ...replica });
     assert.deepEqual(r.adicionais, []);

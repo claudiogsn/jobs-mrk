@@ -7,7 +7,7 @@
 // conta a conta contra a API na RED Burger - Barra, de 1 a 22/11/2026: ver docs/mrksync-vendas.md.
 //
 // Adicionais (MRK-000193): o adicional escolhido dentro do item (carrossel) não sai na NFC-e nem na TBDETCONTA; o PDV
-// soma o preço dele ao item e grava o produto só na TBKIT_DET, com a marca ADIC. Para a baixa de estoque contar o
+// soma o preço dele ao item e grava o produto só na TBKIT_DET. Para a baixa de estoque contar o
 // insumo, cada adicional vira uma linha própria do sales com valor 0 (o valor já está no item, e o faturamento não
 // conta duas vezes). Saem em `adicionais`, separados de `vendas`, para o comparador com a API seguir igual.
 //
@@ -35,8 +35,17 @@ const hhmm = (v) => {
     return /^\d{4}$/.test(s) ? `${s.slice(0, 2)}:${s.slice(2)}` : null;
 };
 
-/** Linha da TBKIT_DET que é adicional (ADIC = 'S'). As outras são componentes de kit/combo, já baixados pela ficha. */
-const ehAdicional = (k) => ['S', 'T', '1'].includes((texto(k.ADIC) || '').trim().toUpperCase());
+/**
+ * Linha da TBKIT_DET que é adicional. O PDV da Barra deixa ADIC vazio em todas as linhas, então vale a categoria do
+ * produto ("ADICIONAIS"); se o PDV preencher ADIC, vale a marca. As outras são ponto da carne e componentes de
+ * kit/combo, já baixados pela ficha. QUANT 0 é adicional desfeito (item cancelado ou transferido): não consome.
+ */
+function ehAdicional(k, nomeCategoria) {
+    if (num(k.QUANT) <= 0) return false;
+    const marca = (texto(k.ADIC) || '').trim().toUpperCase();
+    if (marca) return ['S', 'T', '1'].includes(marca);
+    return (texto(nomeCategoria) || '').trim().toUpperCase() === 'ADICIONAIS';
+}
 
 const MODOS = { BALCAO: 1, DELIVERY: 2, SALAO: 3 };
 
@@ -103,7 +112,8 @@ function montarVendas(p) {
     const categoria = new Map((p.categorias || []).map((x) => [num(x.CODIGO), texto(x.NOME)]));
     const forma = new Map((p.formas || []).map((f) => [num(f.NUMERO), f]));
     const meio = new Map((p.meios || []).map((m) => [num(m.id_externo), m]));
-    const kitsPorItem = agrupar((p.kits || []).filter(ehAdicional), (k) => `${num(k.NUM_CONTROLE)}|${num(k.SEQUENCIAL)}`);
+    const nomeCategoria = (codProd) => categoria.get(num((produto.get(codProd) || {}).CATEG));
+    const kitsPorItem = agrupar((p.kits || []).filter((k) => ehAdicional(k, nomeCategoria(num(k.CODIGO)))), (k) => `${num(k.NUM_CONTROLE)}|${num(k.SEQUENCIAL)}`);
 
     const caixa = [];
     const vendas = [];
@@ -256,7 +266,7 @@ function montarVendas(p) {
                     valorLiquido: 0,
                     modoVenda: modo,
                     idModoVenda: MODOS[modo],
-                    quantidade: Math.trunc((num(k.QUANT) || 1) * (num(d.QUANT) || 1)),
+                    quantidade: Math.trunc(num(k.QUANT) * (num(d.QUANT) || 1)),
                     dtLancamento: `${dataContabil} 00:00:00`,
                     unidade: (pr && texto(pr.UND)) || null,
                     lojaId: p.unidade.id,

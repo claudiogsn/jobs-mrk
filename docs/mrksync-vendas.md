@@ -121,7 +121,7 @@ mesmo total. O comparador lista essas notas à parte e não reprova por elas; a 
 Quando o adicional é escolhido **dentro** do item (carrossel, lançamento secundário), o PDV soma o preço dele ao item
 (CHICKENLICIOUS R$ 41,90 + AD FRANGO R$ 11,90 = R$ 53,80, conta 85112 de 23/11 na Barra) e o produto do adicional
 não sai na TBDETCONTA nem na NFC-e. A API do Menew também nunca trouxe esse adicional. Ele fica só na **TBKIT_DET**,
-ligado ao item por `NUM_CONTROLE + SEQUENCIAL`, com a marca `ADIC`.
+ligado ao item por `NUM_CONTROLE + SEQUENCIAL`.
 
 Para a baixa de estoque contar o insumo, cada adicional vira uma linha própria do `sales`:
 
@@ -133,12 +133,16 @@ Para a baixa de estoque contar o insumo, cada adicional vira uma linha própria 
 | `valor*` | **0**: o valor já está no item, então o faturamento não conta duas vezes |
 | `__nfNumeroC`, `dtLancamento`, `modoVenda` | os da conta |
 
-- Só linhas com `ADIC = 'S'`. As outras são componentes de kit/combo, que a ficha do combo já baixa.
+- Só produtos da categoria `ADICIONAIS` (TBPROD.CATEG → TBCATEG.NOME; 24 na Barra): `ADIC` vem vazio em todas as
+  linhas da Barra. Se o PDV preencher `ADIC`, vale a marca. As outras linhas são ponto da carne e componentes de
+  kit/combo, que a ficha do combo já baixa.
+- `QUANT` 0 é adicional desfeito (item cancelado ou transferido) e não entra.
 - Só itens que entram na venda: conta fechada com NFC-e, item com `STATUS 2` e `CANCELA 0`.
 - Saem em `adicionais`, separados de `vendas`: o comparador com a API não muda.
 - Depende da migration 000036 do mrk-core (`integracao_menew_tbkit_det`) e do MrkSync 1.0.2 na loja. Antes disso a
   leitura volta vazia e nada muda.
-- **A conferir com os primeiros dados reais:** o valor de `ADIC` e se `QUANT` é por unidade do item.
+- Conferido com os dados reais (30/11/2026): em 3.100 itens com adicional, todos têm 1 unidade, e com `QUANT` 2 o
+  preço do item soma dois adicionais. Se aparecer item com 2 ou mais unidades, `QUANT` é tratado como por unidade.
 
 ### `api_pagamentos` (TBPAGCONTA)
 
