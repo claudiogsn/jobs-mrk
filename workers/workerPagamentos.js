@@ -175,6 +175,49 @@ async function salvarPagamentos(conn, dados, lojaId, dtInicio, dtFim, systemUnit
     for (const chunk of chunks) await conn.query(sql, [chunk]);
 }
 
+// Chave de acesso da NFC-e de cada operação, do método `comprovante` (uma linha por nota).
+// O id_operacao é o mesmo do api_pagamentos, e é por ele que a Conferência de Caixa mostra a chave.
+async function salvarComprovantesNfce(conn, dados, lojaId, dtInicio, dtFim, systemUnitId) {
+    if (!Array.isArray(dados)) return 0;
+
+    const rows = [];
+    for (const c of dados) {
+        if (!c || !c.idOperacao) continue;
+        const chave = String(c.chaveNfe ?? '').replace(/\D/g, '');
+        const dataMov = ajustarData(c.dataMovimento) || dtInicio;
+        rows.push([
+            systemUnitId, String(lojaId), String(c.idOperacao), dataMov,
+            c.denominacao ?? null,
+            Number.isFinite(Number(c.nfNumero)) && c.nfNumero !== null ? Number(c.nfNumero) : null,
+            Number.isFinite(Number(c.nfSerie)) && c.nfSerie !== null ? Number(c.nfSerie) : null,
+            chave.length === 44 ? chave : null,
+            c.valor ?? null,
+            (c.cancelado === true || c.cancelado === 'true') ? 1 : 0,
+            (c.inutilizado === true || c.inutilizado === 'true') ? 1 : 0,
+            ajustarDateTime(c.emissao) || null
+        ]);
+    }
+
+    await conn.beginTransaction();
+    try {
+        await conn.execute(`
+            DELETE FROM api_pagamentos_nfce
+            WHERE system_unit_id = ? AND data_movimento BETWEEN ? AND ?
+        `, [systemUnitId, dtInicio, dtFim]);
+
+        const sql = `INSERT INTO api_pagamentos_nfce (
+            system_unit_id, id_loja, id_operacao, data_movimento, denominacao, nf_numero, nf_serie,
+            chave_acesso, valor, cancelado, inutilizado, emissao
+        ) VALUES ?`;
+        for (const chunk of chunkArray(rows, CHUNK_SIZE)) await conn.query(sql, [chunk]);
+        await conn.commit();
+    } catch (e) {
+        await conn.rollback();
+        throw e;
+    }
+    return rows.length;
+}
+
 async function salvarFechamentoCaixa(conn, dados, lojaId, dtInicio, dtFim) {
     if (!dados || dados.length === 0) return;
 
@@ -353,6 +396,24 @@ async function ExecuteJobConferencia({ group_id, data } = {}) {
                 log(`  ❌ Erro Pagamentos: ${e.message}`, 'workerConferencia');
             }
 
+            // --- CHAMADA 2b: COMPROVANTES (chave da NFC-e de cada operação) ---
+            // Só grava quando a API respondeu: uma falha não apaga as chaves já gravadas do dia.
+            try {
+                const respComp = await callMenew({
+                    token: authToken,
+                    requests: { jsonrpc: '2.0', method: 'comprovante', params: { lojas: lojaId, dtinicio: dtFormatada, dtfim: dtFormatada }, id: '1' }
+                }, authToken);
+
+                if (Array.isArray(respComp?.result)) {
+                    const n = await salvarComprovantesNfce(conn, respComp.result, lojaId, dtFormatada, dtFormatada, systemUnitId);
+                    log(`  ✅ Comprovantes NFC-e: ${n} registros`, 'workerConferencia');
+                } else {
+                    log(`  ℹ️ Comprovantes NFC-e: sem resposta`, 'workerConferencia');
+                }
+            } catch (e) {
+                log(`  ❌ Erro Comprovantes NFC-e: ${e.message}`, 'workerConferencia');
+            }
+
             // --- CHAMADA 3: FECHAMENTO CAIXA ---
             try {
                 const respFech = await callMenew({
@@ -418,6 +479,6 @@ async function WorkerJobConferencia(dt_inicio, dt_fim, group_id) {
     }
 }
 
-module.exports = { ExecuteJobConferencia, WorkerJobConferencia };
+module.exports = { ExecuteJobConferencia, WorkerJobConferencia, salvarComprovantesNfce };
 
 if (require.main === module) { WorkerJobConferencia() }

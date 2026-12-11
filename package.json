@@ -18,7 +18,8 @@
     "test:faturamento": "node --test tests/faturamento.test.js",
     "test:mrksync": "node --test tests/mrksync.test.js",
     "worker:mrksync-comparador": "node workers/workerMrkSyncComparador.js",
-    "worker:mrksync-vendas": "node workers/workerMrkSyncVendas.js"
+    "worker:mrksync-vendas": "node workers/workerMrkSyncVendas.js",
+    "test:comprovantes": "node --test tests/comprovantesNfce.test.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1161.0",
