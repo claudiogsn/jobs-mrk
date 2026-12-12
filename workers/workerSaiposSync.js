@@ -313,6 +313,42 @@ async function ProcessJobSaiposAll(dataInicio, dataFim) {
 }
 
 /**
+ * Registra no portal os alertas de produtos vendidos sem vínculo com o cadastro.
+ * Os dados da loja já foram gravados: falha aqui só vai para o log.
+ */
+async function registrarAlertasSaipos(systemUnitId, alertas) {
+    if (alertas.length === 0) return;
+    try {
+        const res = await callPHP('registerSaiposAlerts', { system_unit_id: systemUnitId, alertas });
+        if (res?.status !== 'success') {
+            throw new Error(res?.message || 'resposta inesperada do portal');
+        }
+        log(`⚠️ [Saipos #${systemUnitId}] ${alertas.length} produto(s) sem vínculo. ${res.message}`, 'saipos');
+    } catch (err) {
+        log(`❌ [Saipos #${systemUnitId}] Falha ao registrar alertas de produtos sem vínculo: ${err.message}`, 'saipos');
+    }
+}
+
+/**
+ * Dispara a baixa de estoque das vendas, dia a dia, a partir do _bi_sales.
+ * O portal refaz o documento do dia (v-AAAAMMDD), então reprocessar não duplica a baixa.
+ */
+async function baixarEstoqueSaipos(systemUnitId, datas) {
+    for (const data of datas) {
+        try {
+            const res = await callPHP('importMovBySalesCons', { system_unit_id: systemUnitId, data });
+            if (res?.status !== 'success') {
+                // O portal devolve texto puro quando não há o que baixar (ex.: sem ficha técnica)
+                throw new Error(res?.message || (typeof res === 'string' ? res : 'resposta inesperada do portal'));
+            }
+            log(`📉 [Saipos #${systemUnitId}] Baixa de estoque de ${data}: ${res.message}`, 'saipos');
+        } catch (err) {
+            log(`⚠️ [Saipos #${systemUnitId}] Baixa de estoque de ${data} não realizada: ${err.message}`, 'saipos');
+        }
+    }
+}
+
+/**
  * Sincroniza uma loja específica da Saipos
  */
 async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitNameParam = null) {
@@ -354,6 +390,7 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
 
     const mapaProdutos = new Map();
     const produtosFaltantes = new Map();
+    const alertasSemVinculo = new Map();
 
     prodRows.forEach(p => {
         const codInterno = parseInt(p.codigo, 10);
@@ -547,6 +584,7 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                     } else {
                         const chaveFaltante = integrationCode || storeItemId || descItem;
                         produtosFaltantes.set(chaveFaltante, descItem);
+                        alertasSemVinculo.set(chaveFaltante, { codigo: integrationCode || storeItemId, nome: descItem });
                     }
 
                     // Processa complementos/adicionais (choices)
@@ -597,6 +635,11 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                             biChoice.valor_liquido += (vAdicional * qtd);
                         } else if (choiceId) {
                             produtosFaltantes.set(choiceId, `[Adicional] ${descChoice}`);
+                            // Opção grátis e sem código é só observação ("sem cebola"): não gera alerta
+                            if (choiceIntegrationCode || vAdicional > 0) {
+                                const codigoChoice = choiceIntegrationCode || choiceId;
+                                alertasSemVinculo.set(codigoChoice, { codigo: codigoChoice, nome: `[Adicional] ${descChoice}` });
+                            }
                         }
                     }
                 }
@@ -674,6 +717,11 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
         await conn.commit();
 
         log(`✅ [Saipos #${systemUnitId}] Sucesso: ${totalVendasCaixa} vendas, R$ ${totalFaturado.toFixed(2)} faturados, ${totalItensVendidos} itens vendidos, ${biSalesAgrupados.size} produtos consolidados em _bi_sales.`, 'saipos');
+
+        // Depois do commit: o portal lê o _bi_sales por outra conexão
+        await registrarAlertasSaipos(systemUnitId, Array.from(alertasSemVinculo.values()));
+        const datasVendidas = new Set(Array.from(biSalesAgrupados.values()).map(bi => bi.data_movimento.slice(0, 10)));
+        await baixarEstoqueSaipos(systemUnitId, Array.from(datasVendidas).sort());
 
         return {
             success: true,
