@@ -6,6 +6,8 @@ const { getConnection, callPHP } = require('../utils/utils');
 const { log } = require('../utils/logger');
 const { getTakeatSession } = require('../utils/takeatAuth');
 const { baixarEstoqueVendas } = require('../utils/baixaEstoque');
+const { limparBiSales } = require('../utils/biSales');
+const { registrarAlertasSemVinculo } = require('../utils/alertasPdv');
 
 const TAKEAT_BASE_URL = process.env.TAKEAT_API_BASE_URL || 'https://webhook.takeat.app/api/v1';
 
@@ -158,6 +160,7 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
 
     const mapaProdutos = new Map();
     const produtosFaltantes = new Map();
+    const alertasSemVinculo = new Map();
 
     prodRows.forEach(p => {
         const codInterno = parseInt(p.codigo, 10);
@@ -171,7 +174,8 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
     log(`📦 [Takeat #${systemUnitId}] Mapa carregado: ${mapaProdutos.size} chaves de produtos/PDV.`, 'takeat');
 
     // 2. Quebra o período em blocos de até 2 dias para respeitar o limite máximo da API Takeat (máx 3 dias por chamada)
-    let curStart = DateTime.fromISO(dataInicio, { zone: 'America/Sao_Paulo' }).startOf('day');
+    // Começa um dia antes: a comanda aberta na véspera e fechada dentro do período conta no dia do fechamento
+    let curStart = DateTime.fromISO(dataInicio, { zone: 'America/Sao_Paulo' }).minus({ days: 1 }).startOf('day');
     const finalEnd = DateTime.fromISO(dataFim, { zone: 'America/Sao_Paulo' }).endOf('day');
 
     const chunks = [];
@@ -292,6 +296,8 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
             const completedIso = session.completed_at || session.end_time || session.start_time;
             const dtCompleta = DateTime.fromISO(completedIso, { zone: 'utc' }).setZone('America/Sao_Paulo');
             const dataContabil = dtCompleta.toISODate();
+            // Fora do período o dia viria incompleto e sobrescreveria o total certo no _bi_sales
+            if (dataContabil < dataInicio || dataContabil > dataFim) continue;
             const horaLancamento = dtCompleta.toFormat('HH:mm:ss');
             const horaInteira = dtCompleta.hour; // 0..23 para o gráfico de faturamento por hora
 
@@ -438,6 +444,7 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
 
                         } else if (takeatProdId) {
                             produtosFaltantes.set(takeatProdId, takeatProdNome);
+                            alertasSemVinculo.set(takeatProdId, { codigo: takeatProdId, nome: takeatProdNome });
                         }
 
                         // Processa Complementos/Adicionais
@@ -483,6 +490,10 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
                                     biComp.quantidade += qtdComp;
                                 } else if (takeatCompId) {
                                     produtosFaltantes.set(takeatCompId, `[Adicional] ${takeatCompNome}`);
+                                    // Complemento grátis costuma ser só observação ("sem cebola"): não gera alerta
+                                    if (parseFloat(comp.price ?? comp.complement?.price ?? 0) > 0) {
+                                        alertasSemVinculo.set(takeatCompId, { codigo: takeatCompId, nome: `[Adicional] ${takeatCompNome}` });
+                                    }
                                 }
                             }
                         }
@@ -528,6 +539,7 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
             ];
         });
 
+        await limparBiSales(conn, systemUnitId, dataInicio, dataFim);
         await batchUpsertBiSales(conn, rowsBi);
 
         // Atualiza status e timestamp da sincronização em unit_integracoes
@@ -545,10 +557,8 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
         log(`✅ [Takeat #${systemUnitId}] Sucesso: ${totalItensVendidos} itens vendidos, R$ ${totalFaturado.toFixed(2)} faturados, ${biSalesAgrupados.size} produtos consolidados em _bi_sales.`, 'takeat');
 
         if (sincronizarEstoque) {
-            // Só os dias do período: comanda fechada depois da meia-noite cai num dia que veio incompleto
-            const datasVendidas = new Set(Array.from(biSalesAgrupados.values())
-                .map(bi => bi.data_movimento.slice(0, 10))
-                .filter(data => data >= dataInicio && data <= dataFim));
+            await registrarAlertasSemVinculo({ callPHP, log }, 'Takeat', systemUnitId, Array.from(alertasSemVinculo.values()));
+            const datasVendidas = new Set(Array.from(biSalesAgrupados.values()).map(bi => bi.data_movimento.slice(0, 10)));
             await baixarEstoqueVendas({ callPHP, log }, 'Takeat', systemUnitId, Array.from(datasVendidas).sort());
         }
 

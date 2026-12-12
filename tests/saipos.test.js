@@ -122,11 +122,27 @@ for (const faturamento of [0, 1]) {
         const bi = sqls.find(q => q.sql.includes('INSERT INTO _bi_sales')).params[0];
         assert.deepEqual(plain(bi.map(l => l.slice(0, 3))), [['2026-12-10 00:00:00', 100, 2]]);
 
-        // Limpa o que foi gravado antes do cancelamento, sem apagar produto com venda válida no dia
+        // Limpa o que foi gravado antes do cancelamento
         const apagadas = sqls.find(q => q.sql.includes('DELETE FROM sales')).params;
         assert.deepEqual(plain(apagadas), [336, ['saipos-336-item-2', 'saipos-336-item-3', 'saipos-336-item-4']]);
         const biApagados = sqls.filter(q => q.sql.includes('DELETE FROM _bi_sales')).map(q => plain(q.params));
-        assert.deepEqual(biApagados, [[336, '336', '2026-12-09 00:00:00', 100]]);
+        assert.deepEqual(biApagados, [[336, '336', '2026-12-09', '2026-12-10']]);
         assert.deepEqual(chamadas, [['importMovBySalesCons', { system_unit_id: 336, data: '2026-12-10' }]]);
     });
 }
+
+test('item e adicional excluídos da venda saem do sales e do _bi_sales', async () => {
+    const sqls = [];
+    const lista = [{ id_sale: 1, shift_date: '2026-12-10', items: [
+        item({ id_sale_item: 1, choices: [{ id_sale_item_choice: 8, integration_code: 'PDV1', deleted: 'S' }] }),
+        item({ id_sale_item: 2, deleted: 'S' }),
+    ] }];
+    const worker = load(lista, async () => ({ status: 'success', message: 'ok' }));
+    await worker.ProcessStoreSaipos(conexao([], {}, sqls), 336, '2026-12-10', '2026-12-10', 'Loja');
+
+    const apagadas = sqls.find(q => q.sql.includes('DELETE FROM sales')).params;
+    assert.deepEqual(plain(apagadas), [336, ['saipos-336-choice-8', 'saipos-336-item-2']]);
+    const ordem = sqls.map(q => q.sql).filter(q => q.includes('_bi_sales')).map(q => q.trim().split(' ')[0]);
+    assert.deepEqual(ordem, ['DELETE', 'INSERT']);
+    assert.equal(sqls.find(q => q.sql.includes('INSERT INTO _bi_sales')).params[0][0][2], 1);
+});

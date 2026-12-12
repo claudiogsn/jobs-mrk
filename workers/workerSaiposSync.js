@@ -5,6 +5,8 @@ const { randomUUID } = require('crypto');
 const { getConnection, callPHP } = require('../utils/utils');
 const { log } = require('../utils/logger');
 const { baixarEstoqueVendas } = require('../utils/baixaEstoque');
+const { limparBiSales } = require('../utils/biSales');
+const { registrarAlertasSemVinculo } = require('../utils/alertasPdv');
 
 const SAIPOS_BASE_URL = process.env.SAIPOS_API_BASE_URL || 'https://data.saipos.io/v1';
 
@@ -314,23 +316,6 @@ async function ProcessJobSaiposAll(dataInicio, dataFim) {
 }
 
 /**
- * Registra no portal os alertas de produtos vendidos sem vínculo com o cadastro.
- * Os dados da loja já foram gravados: falha aqui só vai para o log.
- */
-async function registrarAlertasSaipos(systemUnitId, alertas) {
-    if (alertas.length === 0) return;
-    try {
-        const res = await callPHP('registerSaiposAlerts', { system_unit_id: systemUnitId, alertas });
-        if (res?.status !== 'success') {
-            throw new Error(res?.message || 'resposta inesperada do portal');
-        }
-        log(`⚠️ [Saipos #${systemUnitId}] ${alertas.length} produto(s) sem vínculo. ${res.message}`, 'saipos');
-    } catch (err) {
-        log(`❌ [Saipos #${systemUnitId}] Falha ao registrar alertas de produtos sem vínculo: ${err.message}`, 'saipos');
-    }
-}
-
-/**
  * Sincroniza uma loja específica da Saipos
  */
 async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitNameParam = null) {
@@ -398,10 +383,9 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
     const rowsPagamentos = [];
     const rowsSales = [];
 
-    // Vendas canceladas: os itens não entram no ranking nem na baixa de estoque
+    // Vendas canceladas e itens excluídos não entram no ranking nem na baixa de estoque
     const idsCanceladas = new Set();
     const itensCancelados = new Set();    // sales.idItemVenda
-    const biCancelados = new Map();       // dia + produto que tinha item em venda cancelada
 
     await conn.beginTransaction();
 
@@ -527,8 +511,6 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
 
                 const items = Array.isArray(saleItemObj.items) ? saleItemObj.items : [];
                 for (const item of items) {
-                    if (item.deleted === 'S' || item.deleted === 'true') continue;
-
                     const descItem = item.desc_sale_item || 'Item sem nome';
                     const integrationCode = String(item.integration_code || '').trim();
                     const storeItemId = String(item.id_store_item || '').trim();
@@ -538,19 +520,11 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                         || (storeItemId && mapaProdutos.get(storeItemId))
                         || null;
 
-                    if (cancelada) {
+                    if (cancelada || item.deleted === 'S' || item.deleted === 'true') {
                         // Guarda o que uma sincronização anterior ao cancelamento pode ter gravado
-                        const marcar = (idItemVenda, codigo) => {
-                            itensCancelados.add(idItemVenda);
-                            if (codigo) biCancelados.set(`${shiftDate}_${codigo}`, { dia: `${shiftDate} 00:00:00`, codigo });
-                        };
-                        marcar(`saipos-${systemUnitId}-item-${item.id_sale_item}`, codMaterial);
+                        itensCancelados.add(`saipos-${systemUnitId}-item-${item.id_sale_item}`);
                         for (const choice of (Array.isArray(item.choices) ? item.choices : [])) {
-                            marcar(
-                                `saipos-${systemUnitId}-choice-${choice.id_sale_item_choice}`,
-                                mapaProdutos.get(String(choice.integration_code || '').trim())
-                                    || mapaProdutos.get(String(choice.id_store_choice_item || '').trim())
-                            );
+                            itensCancelados.add(`saipos-${systemUnitId}-choice-${choice.id_sale_item_choice}`);
                         }
                         continue;
                     }
@@ -603,7 +577,10 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                     // Processa complementos/adicionais (choices)
                     const choices = Array.isArray(item.choices) ? item.choices : [];
                     for (const choice of choices) {
-                        if (choice.deleted === 'S' || choice.deleted === 'true') continue;
+                        if (choice.deleted === 'S' || choice.deleted === 'true') {
+                            itensCancelados.add(`saipos-${systemUnitId}-choice-${choice.id_sale_item_choice}`);
+                            continue;
+                        }
 
                         const descChoice = choice.desc_sale_item_choice || choice.desc_store_choice_item || 'Adicional';
                         const choiceIntegrationCode = String(choice.integration_code || '').trim();
@@ -691,20 +668,12 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
             ], rowsPagamentos);
         }
 
-        // Remove itens gravados antes de a venda ser cancelada. No _bi_sales só sai o produto
-        // sem nenhuma venda válida no dia; os demais são regravados com o total correto.
+        // Remove itens gravados antes de a venda ser cancelada ou de o item ser excluído
         const idsItensCancelados = Array.from(itensCancelados);
         for (let i = 0; i < idsItensCancelados.length; i += 500) {
             await conn.query(
                 'DELETE FROM sales WHERE system_unit_id = ? AND idItemVenda IN (?)',
                 [systemUnitId, idsItensCancelados.slice(i, i + 500)]
-            );
-        }
-        for (const [chave, bi] of biCancelados) {
-            if (biSalesAgrupados.has(chave)) continue;
-            await conn.execute(
-                'DELETE FROM _bi_sales WHERE system_unit_id = ? AND custom_code = ? AND data_movimento = ? AND cod_material = ?',
-                [systemUnitId, String(systemUnitId), bi.dia, bi.codigo]
             );
         }
 
@@ -716,6 +685,7 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
             ], rowsSales);
         }
 
+        if (sincronizarEstoque) await limparBiSales(conn, systemUnitId, dataInicio, dataFim);
         if (biSalesAgrupados.size > 0) {
             const rowsBi = Array.from(biSalesAgrupados.values()).map(bi => {
                 const vUnit = bi.quantidade > 0 ? (bi.valor_liquido / bi.quantidade) : 0;
@@ -749,7 +719,7 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
         log(`✅ [Saipos #${systemUnitId}] Sucesso: ${totalVendasCaixa} vendas, R$ ${totalFaturado.toFixed(2)} faturados, ${totalItensVendidos} itens vendidos, ${biSalesAgrupados.size} produtos consolidados em _bi_sales.`, 'saipos');
 
         // Depois do commit: o portal lê o _bi_sales por outra conexão
-        await registrarAlertasSaipos(systemUnitId, Array.from(alertasSemVinculo.values()));
+        await registrarAlertasSemVinculo({ callPHP, log }, 'Saipos', systemUnitId, Array.from(alertasSemVinculo.values()));
         const datasVendidas = new Set(Array.from(biSalesAgrupados.values()).map(bi => bi.data_movimento.slice(0, 10)));
         await baixarEstoqueVendas({ callPHP, log }, 'Saipos', systemUnitId, Array.from(datasVendidas).sort());
 
