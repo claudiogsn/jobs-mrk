@@ -9,7 +9,7 @@ const TAKEAT_SESSION_URL = 'https://webhook.takeat.app/public/api/sessions';
  * 
  * @param {object} conn Conexão MySQL
  * @param {number} systemUnitId ID da unidade
- * @returns {Promise<{token: string, restaurantId: number|null, fantasyName: string, cnpj: string}>}
+ * @returns {Promise<{token: string, restaurantId: number|null, fantasyName: string, cnpj: string, sincronizarEstoque: boolean}>}
  */
 async function getTakeatSession(conn, systemUnitId) {
     const [rows] = await conn.execute(`
@@ -32,6 +32,8 @@ async function getTakeatSession(conn, systemUnitId) {
     }
     if (!config) config = {};
 
+    const sincronizarEstoque = config.estoque !== 0; // Default: true
+
     const tokenCreatedAt = config.token_created_at ? new Date(config.token_created_at) : null;
     const dezDiasEmMs = 10 * 24 * 60 * 60 * 1000;
 
@@ -41,7 +43,8 @@ async function getTakeatSession(conn, systemUnitId) {
             token: config.token,
             restaurantId: config.restaurant_id || null,
             fantasyName: config.fantasy_name || config.restaurant_name || '',
-            cnpj: config.cnpj || ''
+            cnpj: config.cnpj || '',
+            sincronizarEstoque
         };
     }
 
@@ -83,7 +86,8 @@ async function getTakeatSession(conn, systemUnitId) {
         token,
         restaurantId: config.restaurant_id,
         fantasyName: config.fantasy_name || config.restaurant_name || '',
-        cnpj: config.cnpj || ''
+        cnpj: config.cnpj || '',
+        sincronizarEstoque
     };
 }
 

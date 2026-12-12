@@ -5,6 +5,7 @@ const { randomUUID } = require('crypto');
 const { getConnection, callPHP } = require('../utils/utils');
 const { log } = require('../utils/logger');
 const { getTakeatSession } = require('../utils/takeatAuth');
+const { baixarEstoqueVendas } = require('../utils/baixaEstoque');
 
 const TAKEAT_BASE_URL = process.env.TAKEAT_API_BASE_URL || 'https://webhook.takeat.app/api/v1';
 
@@ -147,7 +148,7 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
     }
 
     log(`🔄 [Takeat #${systemUnitId}] Obtendo sessão e token da loja (${unitName})...`, 'takeat');
-    const { token, restaurantId, fantasyName } = await getTakeatSession(conn, systemUnitId);
+    const { token, restaurantId, fantasyName, sincronizarEstoque } = await getTakeatSession(conn, systemUnitId);
 
     // 1. Carrega mapeamento de produtos indexado por codigo_pdv
     const [prodRows] = await conn.execute(
@@ -543,14 +544,13 @@ async function ProcessStoreTakeat(conn, systemUnitId, dataInicio, dataFim, unitN
 
         log(`✅ [Takeat #${systemUnitId}] Sucesso: ${totalItensVendidos} itens vendidos, R$ ${totalFaturado.toFixed(2)} faturados, ${biSalesAgrupados.size} produtos consolidados em _bi_sales.`, 'takeat');
 
-        // Dispara baixa de estoque por data no backend PHP
-        try {
-            await callPHP('processarBaixaEstoqueVendas', {
-                system_unit_id: systemUnitId,
-                data_inicio: dataInicio,
-                data_fim: dataFim
-            });
-        } catch (e) {}
+        if (sincronizarEstoque) {
+            // Só os dias do período: comanda fechada depois da meia-noite cai num dia que veio incompleto
+            const datasVendidas = new Set(Array.from(biSalesAgrupados.values())
+                .map(bi => bi.data_movimento.slice(0, 10))
+                .filter(data => data >= dataInicio && data <= dataFim));
+            await baixarEstoqueVendas({ callPHP, log }, 'Takeat', systemUnitId, Array.from(datasVendidas).sort());
+        }
 
         return {
             success: true,

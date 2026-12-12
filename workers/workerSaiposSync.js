@@ -4,6 +4,7 @@ const { DateTime } = require('luxon');
 const { randomUUID } = require('crypto');
 const { getConnection, callPHP } = require('../utils/utils');
 const { log } = require('../utils/logger');
+const { baixarEstoqueVendas } = require('../utils/baixaEstoque');
 
 const SAIPOS_BASE_URL = process.env.SAIPOS_API_BASE_URL || 'https://data.saipos.io/v1';
 
@@ -326,25 +327,6 @@ async function registrarAlertasSaipos(systemUnitId, alertas) {
         log(`⚠️ [Saipos #${systemUnitId}] ${alertas.length} produto(s) sem vínculo. ${res.message}`, 'saipos');
     } catch (err) {
         log(`❌ [Saipos #${systemUnitId}] Falha ao registrar alertas de produtos sem vínculo: ${err.message}`, 'saipos');
-    }
-}
-
-/**
- * Dispara a baixa de estoque das vendas, dia a dia, a partir do _bi_sales.
- * O portal refaz o documento do dia (v-AAAAMMDD), então reprocessar não duplica a baixa.
- */
-async function baixarEstoqueSaipos(systemUnitId, datas) {
-    for (const data of datas) {
-        try {
-            const res = await callPHP('importMovBySalesCons', { system_unit_id: systemUnitId, data });
-            if (res?.status !== 'success') {
-                // O portal devolve texto puro quando não há o que baixar (ex.: sem ficha técnica)
-                throw new Error(res?.message || (typeof res === 'string' ? res : 'resposta inesperada do portal'));
-            }
-            log(`📉 [Saipos #${systemUnitId}] Baixa de estoque de ${data}: ${res.message}`, 'saipos');
-        } catch (err) {
-            log(`⚠️ [Saipos #${systemUnitId}] Baixa de estoque de ${data} não realizada: ${err.message}`, 'saipos');
-        }
     }
 }
 
@@ -721,7 +703,7 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
         // Depois do commit: o portal lê o _bi_sales por outra conexão
         await registrarAlertasSaipos(systemUnitId, Array.from(alertasSemVinculo.values()));
         const datasVendidas = new Set(Array.from(biSalesAgrupados.values()).map(bi => bi.data_movimento.slice(0, 10)));
-        await baixarEstoqueSaipos(systemUnitId, Array.from(datasVendidas).sort());
+        await baixarEstoqueVendas({ callPHP, log }, 'Saipos', systemUnitId, Array.from(datasVendidas).sort());
 
         return {
             success: true,
