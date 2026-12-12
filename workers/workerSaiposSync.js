@@ -398,17 +398,29 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
     const rowsPagamentos = [];
     const rowsSales = [];
 
+    // Vendas canceladas: os itens não entram no ranking nem na baixa de estoque
+    const idsCanceladas = new Set();
+    const itensCancelados = new Set();    // sales.idItemVenda
+    const biCancelados = new Map();       // dia + produto que tinha item em venda cancelada
+
     await conn.beginTransaction();
 
     try {
         // =========================================================================
         // PARTE 1: Fechamento de Caixa e Formas de Pagamento (/search_sales)
         // =========================================================================
-        if (importarFaturamento) {
+        // O cancelamento vem do /search_sales, então o estoque também depende dessa consulta
+        let sales = [];
+        if (importarFaturamento || sincronizarEstoque) {
             log(`🌐 [Saipos #${systemUnitId}] Consultando vendas em /search_sales (${filterStart} a ${filterEnd})...`, 'saipos');
-            const sales = await fetchSaiposSales(token, filterStart, filterEnd, storeId);
+            sales = await fetchSaiposSales(token, filterStart, filterEnd, storeId);
             log(`📊 [Saipos #${systemUnitId}] ${sales.length} vendas retornadas da Saipos.`, 'saipos');
+            for (const sale of sales) {
+                if (vendaCanceladaSaipos(sale)) idsCanceladas.add(String(sale.id_sale));
+            }
+        }
 
+        if (importarFaturamento) {
             for (const sale of sales) {
                 const idSale = sale.id_sale;
                 const shiftDate = (sale.shift_date || dataInicio).split('T')[0];
@@ -511,6 +523,8 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                 const createdAtStr = (saleItemObj.created_at || `${shiftDate} 12:00:00`).replace('T', ' ');
                 const modoVenda = normalizeModoVendaSaipos(saleItemObj.id_sale_type);
 
+                const cancelada = idsCanceladas.has(String(idSale)) || vendaCanceladaSaipos(saleItemObj);
+
                 const items = Array.isArray(saleItemObj.items) ? saleItemObj.items : [];
                 for (const item of items) {
                     if (item.deleted === 'S' || item.deleted === 'true') continue;
@@ -523,6 +537,23 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                     const codMaterial = (integrationCode && mapaProdutos.get(integrationCode))
                         || (storeItemId && mapaProdutos.get(storeItemId))
                         || null;
+
+                    if (cancelada) {
+                        // Guarda o que uma sincronização anterior ao cancelamento pode ter gravado
+                        const marcar = (idItemVenda, codigo) => {
+                            itensCancelados.add(idItemVenda);
+                            if (codigo) biCancelados.set(`${shiftDate}_${codigo}`, { dia: `${shiftDate} 00:00:00`, codigo });
+                        };
+                        marcar(`saipos-${systemUnitId}-item-${item.id_sale_item}`, codMaterial);
+                        for (const choice of (Array.isArray(item.choices) ? item.choices : [])) {
+                            marcar(
+                                `saipos-${systemUnitId}-choice-${choice.id_sale_item_choice}`,
+                                mapaProdutos.get(String(choice.integration_code || '').trim())
+                                    || mapaProdutos.get(String(choice.id_store_choice_item || '').trim())
+                            );
+                        }
+                        continue;
+                    }
 
                     const qtd = parseFloat(item.quantity || 1);
                     const vUnit = parseFloat(item.unit_price || 0);
@@ -658,6 +689,23 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
                 'taxa_comissao', 'valor_comissao', 'nsu', 'adquirente', 'autorizacao',
                 'id_tipo', 'tipo_pagamento', 'bandeira', 'origem', 'system_unit_id'
             ], rowsPagamentos);
+        }
+
+        // Remove itens gravados antes de a venda ser cancelada. No _bi_sales só sai o produto
+        // sem nenhuma venda válida no dia; os demais são regravados com o total correto.
+        const idsItensCancelados = Array.from(itensCancelados);
+        for (let i = 0; i < idsItensCancelados.length; i += 500) {
+            await conn.query(
+                'DELETE FROM sales WHERE system_unit_id = ? AND idItemVenda IN (?)',
+                [systemUnitId, idsItensCancelados.slice(i, i + 500)]
+            );
+        }
+        for (const [chave, bi] of biCancelados) {
+            if (biSalesAgrupados.has(chave)) continue;
+            await conn.execute(
+                'DELETE FROM _bi_sales WHERE system_unit_id = ? AND custom_code = ? AND data_movimento = ? AND cod_material = ?',
+                [systemUnitId, String(systemUnitId), bi.dia, bi.codigo]
+            );
         }
 
         if (rowsSales.length > 0) {
