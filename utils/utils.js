@@ -238,8 +238,9 @@ async function callTecnoSpeed(systemUnitId, axiosConfig) {
     const finalConfig = {
         ...axiosConfig,
         headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             ...axiosConfig.headers,
+            // Exigido pela TecnoSpeed: User-Agent fixo em todas as chamadas.
+            'User-Agent': 'MRK-Portal/1.0',
         }
     };
 
