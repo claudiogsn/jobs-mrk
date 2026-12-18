@@ -32,7 +32,12 @@ const jobMap = {
     },
     ExecuteJobSaiposSync: async () => {
         const ontem = require('luxon').DateTime.now().setZone('America/Sao_Paulo').minus({ days: 1 }).toISODate();
-        return require('../workers/workerSaiposSync').ProcessJobSaiposAll(ontem, ontem);
+        // Ontem e os dias da última semana que ficaram sem dado (Saipos fora do ar na madrugada)
+        return require('../workers/workerSaiposSync').ExecuteVarreduraSaipos(ontem, ontem, { recuperarDias: 7 });
+    },
+    // Só os dias da última semana que ainda estão sem dado: segunda chance no mesmo dia
+    ExecuteJobSaiposPendentes: async () => {
+        return require('../workers/workerSaiposSync').ExecuteVarreduraSaipos(null, null, { recuperarDias: 7 });
     },
 
     // 🔧 Job de teste

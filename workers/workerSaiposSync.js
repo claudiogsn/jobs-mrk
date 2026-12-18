@@ -154,6 +154,46 @@ async function batchUpsertBiSales(conn, rows, batchSize = 100) {
 }
 
 /**
+ * Intervalos entre as tentativas de uma chamada à Saipos. A Data API devolve 503 com
+ * frequência de madrugada, e 3 tentativas em 9 segundos não atravessavam a instabilidade.
+ */
+const SAIPOS_ESPERAS_MS = (process.env.SAIPOS_ESPERAS_MS || '5000,15000,30000,60000')
+    .split(',').map(v => parseInt(v, 10)).filter(v => v >= 0);
+
+/**
+ * Erro que vale tentar de novo: sem resposta (rede/timeout), 429 ou 5xx.
+ * Os demais 4xx (token inválido, intervalo recusado) não mudam com nova tentativa.
+ */
+function erroTemporarioSaipos(err) {
+    const status = err?.response?.status;
+    if (!status) return true;
+    return status === 429 || status >= 500;
+}
+
+/**
+ * GET na Saipos Data API com novas tentativas em erro temporário
+ */
+async function requisitarSaipos(endpoint, token, params) {
+    for (let tentativa = 0; ; tentativa++) {
+        try {
+            return await axios.get(`${SAIPOS_BASE_URL}${endpoint}`, {
+                params,
+                headers: {
+                    Authorization: formatBearerToken(token),
+                    Accept: 'application/json'
+                },
+                timeout: 120000
+            });
+        } catch (err) {
+            if (tentativa >= SAIPOS_ESPERAS_MS.length || !erroTemporarioSaipos(err)) throw err;
+            const espera = SAIPOS_ESPERAS_MS[tentativa];
+            log(`⚠️ Tentativa ${tentativa + 1} falhou em ${endpoint} (${err.message}). Nova tentativa em ${Math.round(espera / 1000)}s...`, 'saipos');
+            await new Promise(r => setTimeout(r, espera));
+        }
+    }
+}
+
+/**
  * Consome o endpoint /search_sales da Saipos com paginação automática
  */
 async function fetchSaiposSales(token, filterDateStart, filterDateEnd, storeId = null) {
@@ -171,26 +211,7 @@ async function fetchSaiposSales(token, filterDateStart, filterDateEnd, storeId =
             p_offset: offset
         };
 
-        let resp;
-        let attempts = 0;
-        while (attempts < 3) {
-            try {
-                resp = await axios.get(`${SAIPOS_BASE_URL}/search_sales`, {
-                    params,
-                    headers: {
-                        Authorization: formatBearerToken(token),
-                        Accept: 'application/json'
-                    },
-                    timeout: 120000
-                });
-                break;
-            } catch (err) {
-                attempts++;
-                if (attempts >= 3) throw err;
-                log(`⚠️ Tentativa ${attempts} falhou em /search_sales (${err.message}). Retentando em 3s...`, 'saipos');
-                await new Promise(r => setTimeout(r, 3000));
-            }
-        }
+        const resp = await requisitarSaipos('/search_sales', token, params);
 
         const list = Array.isArray(resp.data) ? resp.data : [];
         allSales.push(...list);
@@ -229,26 +250,7 @@ async function fetchSaiposSalesItems(token, filterDateStart, filterDateEnd, stor
             p_offset: offset
         };
 
-        let resp;
-        let attempts = 0;
-        while (attempts < 3) {
-            try {
-                resp = await axios.get(`${SAIPOS_BASE_URL}/sales_items`, {
-                    params,
-                    headers: {
-                        Authorization: formatBearerToken(token),
-                        Accept: 'application/json'
-                    },
-                    timeout: 120000
-                });
-                break;
-            } catch (err) {
-                attempts++;
-                if (attempts >= 3) throw err;
-                log(`⚠️ Tentativa ${attempts} falhou em /sales_items (${err.message}). Retentando em 3s...`, 'saipos');
-                await new Promise(r => setTimeout(r, 3000));
-            }
-        }
+        const resp = await requisitarSaipos('/sales_items', token, params);
 
         const list = Array.isArray(resp.data) ? resp.data : [];
         allSalesItems.push(...list);
@@ -269,14 +271,82 @@ async function fetchSaiposSalesItems(token, filterDateStart, filterDateEnd, stor
 }
 
 /**
- * Varre todas as unidades em unit_integracoes com provider = 'saipos' e ativo = 1
+ * Lista os dias (AAAA-MM-DD) de um intervalo fechado
  */
-async function ProcessJobSaiposAll(dataInicio, dataFim) {
+function listarDias(dataInicio, dataFim) {
+    const dias = [];
+    let dia = DateTime.fromISO(dataInicio);
+    const fim = DateTime.fromISO(dataFim);
+    while (dia <= fim) {
+        dias.push(dia.toISODate());
+        dia = dia.plus({ days: 1 });
+    }
+    return dias;
+}
+
+/**
+ * Dias que a varredura deve sincronizar para uma loja.
+ * Além do intervalo pedido, volta `recuperarDias` dias e inclui os que ficaram sem nenhum
+ * dado gravado (a sincronização do dia é atômica: falhou, não grava nada). Não volta para
+ * antes do cadastro da integração. Dia sem venda (loja fechada) é consultado de novo a cada
+ * varredura enquanto estiver na janela, o que custa uma chamada.
+ *
+ * @param {string[]} diasPedidos Dias do intervalo pedido (sempre sincronizados)
+ * @param {string|null} referencia Dia a partir do qual a janela volta (o próprio dia não entra)
+ * @param {number} recuperarDias Tamanho da janela de recuperação
+ * @param {Set<string>} diasComDados Dias que já têm dado gravado
+ * @param {string|null} cadastradaEm Dia do cadastro da integração
+ */
+function diasParaSincronizar(diasPedidos, referencia, recuperarDias, diasComDados, cadastradaEm = null) {
+    const dias = new Set(diasPedidos);
+    if (referencia && recuperarDias > 0) {
+        const ref = DateTime.fromISO(referencia);
+        for (let i = recuperarDias; i >= 1; i--) {
+            const dia = ref.minus({ days: i }).toISODate();
+            if (cadastradaEm && dia < cadastradaEm) continue;
+            if (!diasComDados.has(dia)) dias.add(dia);
+        }
+    }
+    return Array.from(dias).sort();
+}
+
+/**
+ * Dias da janela que já têm venda gravada da loja (caixa ou produtos vendidos)
+ */
+async function buscarDiasComDadosSaipos(conn, systemUnitId, dataInicio, dataFim) {
+    const [caixa] = await conn.execute(`
+        SELECT DISTINCT DATE_FORMAT(dataContabil, '%Y-%m-%d') AS dia
+        FROM movimento_caixa
+        WHERE lojaId = ? AND rede = 'SAIPOS' AND dataContabil >= ? AND dataContabil <= ?
+    `, [systemUnitId, dataInicio, dataFim]);
+    const [produtos] = await conn.execute(`
+        SELECT DISTINCT DATE_FORMAT(data_movimento, '%Y-%m-%d') AS dia
+        FROM _bi_sales
+        WHERE system_unit_id = ? AND data_movimento >= ? AND data_movimento <= ?
+    `, [systemUnitId, `${dataInicio} 00:00:00`, `${dataFim} 23:59:59`]);
+    return new Set([...(caixa || []), ...(produtos || [])].map(r => r.dia));
+}
+
+/**
+ * Varre todas as unidades em unit_integracoes com provider = 'saipos' e ativo = 1.
+ * Cada dia é sincronizado em separado, para a falha de um não derrubar os outros.
+ *
+ * @param {string|null} dataInicio Primeiro dia a sincronizar (null = só os pendentes)
+ * @param {string|null} dataFim Último dia a sincronizar
+ * @param {object} opcoes { recuperarDias: quantos dias para trás procurar dia sem dado }
+ */
+async function ProcessJobSaiposAll(dataInicio, dataFim, opcoes = {}) {
+    const recuperarDias = Number(opcoes.recuperarDias || 0);
+    const diasPedidos = dataInicio ? listarDias(dataInicio, dataFim || dataInicio) : [];
+    // Sem intervalo pedido, a janela termina ontem
+    const referencia = dataInicio || DateTime.now().setZone('America/Sao_Paulo').toISODate();
+
     let conn;
     try {
         conn = await getConnection();
         const [lojas] = await conn.execute(`
-            SELECT ui.system_unit_id, su.name AS unit_name, su.custom_code
+            SELECT ui.system_unit_id, su.name AS unit_name, su.custom_code,
+                   DATE_FORMAT(ui.created_at, '%Y-%m-%d') AS cadastrada_em
             FROM unit_integracoes ui
             JOIN system_unit su ON su.id = ui.system_unit_id
             WHERE ui.provider = 'saipos' AND ui.ativo = 1 AND su.status = 1
@@ -284,35 +354,83 @@ async function ProcessJobSaiposAll(dataInicio, dataFim) {
 
         if (!lojas || lojas.length === 0) {
             log(`ℹ️ [Saipos Worker] Nenhuma loja ativa encontrada em unit_integracoes.`, 'saipos');
-            return { totalLojas: 0, processadas: 0 };
+            return { totalLojas: 0, processadas: 0, diasSincronizados: 0, falhas: [] };
         }
 
-        log(`🚀 [Saipos Worker] Iniciando sincronização para ${lojas.length} loja(s) de ${dataInicio} até ${dataFim}.`, 'saipos');
+        log(`🚀 [Saipos Worker] Iniciando sincronização para ${lojas.length} loja(s)${dataInicio ? ` de ${dataInicio} até ${dataFim || dataInicio}` : ''}${recuperarDias ? `, recuperando pendências de até ${recuperarDias} dia(s)` : ''}.`, 'saipos');
 
         let processadas = 0;
-        for (const loja of lojas) {
-            try {
-                await ProcessStoreSaipos(conn, loja.system_unit_id, dataInicio, dataFim, loja.unit_name);
-                processadas++;
-            } catch (errLoja) {
-                log(`❌ [Saipos Worker] Erro na loja #${loja.system_unit_id} (${loja.unit_name}): ${errLoja.message}`, 'saipos');
+        let diasSincronizados = 0;
+        const falhas = [];
 
+        for (const loja of lojas) {
+            let dias = diasPedidos;
+            try {
+                if (recuperarDias > 0) {
+                    const ref = DateTime.fromISO(referencia);
+                    const comDados = await buscarDiasComDadosSaipos(
+                        conn, loja.system_unit_id,
+                        ref.minus({ days: recuperarDias }).toISODate(),
+                        ref.minus({ days: 1 }).toISODate()
+                    );
+                    dias = diasParaSincronizar(diasPedidos, referencia, recuperarDias, comDados, loja.cadastrada_em);
+                    const pendentes = dias.filter(d => !diasPedidos.includes(d));
+                    if (pendentes.length > 0) {
+                        log(`🩹 [Saipos #${loja.system_unit_id}] Dias sem dados que serão recuperados: ${pendentes.join(', ')}.`, 'saipos');
+                    }
+                }
+            } catch (errJanela) {
+                log(`⚠️ [Saipos #${loja.system_unit_id}] Não foi possível verificar dias pendentes: ${errJanela.message}`, 'saipos');
+            }
+
+            let lojaOk = true;
+            for (const dia of dias) {
+                try {
+                    await ProcessStoreSaipos(conn, loja.system_unit_id, dia, dia, loja.unit_name);
+                    diasSincronizados++;
+                } catch (errLoja) {
+                    lojaOk = false;
+                    falhas.push({ system_unit_id: loja.system_unit_id, loja: loja.unit_name, dia, erro: errLoja.message });
+                    log(`❌ [Saipos Worker] Erro na loja #${loja.system_unit_id} (${loja.unit_name}) no dia ${dia}: ${errLoja.message}`, 'saipos');
+                }
+            }
+
+            if (lojaOk) {
+                processadas++;
+            } else {
+                // Gravado depois do último dia, para um dia que deu certo não esconder a falha
+                const resumo = falhas
+                    .filter(f => f.system_unit_id === loja.system_unit_id)
+                    .map(f => `${f.dia}: ${f.erro}`).join(' | ');
                 try {
                     await conn.execute(`
                         UPDATE unit_integracoes
                         SET status = 'ERRO', ultimo_erro = ?, updated_at = NOW()
                         WHERE system_unit_id = ? AND provider = 'saipos'
-                    `, [errLoja.message.slice(0, 490), loja.system_unit_id]);
+                    `, [resumo.slice(0, 490), loja.system_unit_id]);
                 } catch (e) {}
             }
         }
 
-        log(`🏁 [Saipos Worker] Varredura concluída: ${processadas}/${lojas.length} lojas processadas.`, 'saipos');
-        return { totalLojas: lojas.length, processadas };
+        log(`🏁 [Saipos Worker] Varredura concluída: ${processadas}/${lojas.length} lojas sem falha, ${diasSincronizados} dia(s) sincronizado(s), ${falhas.length} falha(s).`, 'saipos');
+        return { totalLojas: lojas.length, processadas, diasSincronizados, falhas };
 
     } finally {
         if (conn) await conn.end();
     }
+}
+
+/**
+ * Varredura do agendador: lança erro quando algum dia falha, para a execução ficar
+ * registrada como erro em disparos_logs (antes ficava "Executado com sucesso").
+ */
+async function ExecuteVarreduraSaipos(dataInicio, dataFim, opcoes = {}) {
+    const resultado = await ProcessJobSaiposAll(dataInicio, dataFim, opcoes);
+    if (resultado.falhas && resultado.falhas.length > 0) {
+        const resumo = resultado.falhas.map(f => `#${f.system_unit_id} ${f.dia}: ${f.erro}`).join(' | ');
+        throw new Error(`Saipos: ${resultado.falhas.length} dia(s) não sincronizado(s) — ${resumo}`.slice(0, 900));
+    }
+    return resultado;
 }
 
 /**
@@ -740,6 +858,9 @@ async function ProcessStoreSaipos(conn, systemUnitId, dataInicio, dataFim, unitN
 
 module.exports = {
     ProcessJobSaiposAll,
+    ExecuteVarreduraSaipos,
+    diasParaSincronizar,
+    erroTemporarioSaipos,
     ProcessStoreSaipos,
     normalizePaymentMethodSaipos,
     normalizeModoVendaSaipos,

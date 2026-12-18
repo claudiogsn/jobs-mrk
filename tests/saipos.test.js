@@ -5,18 +5,18 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 
-function load(pedidos, callPHP, vendas = []) {
+function load(pedidos, callPHP, vendas = [], extras = {}) {
     const filename = path.resolve(__dirname, '../workers/workerSaiposSync.js');
     const realRequire = createRequire(filename);
     const module = { exports: {} };
     const mocks = {
         dotenv: { config() {} },
-        axios: { get: async url => ({ data: url.endsWith('/search_sales') ? vendas : pedidos }) },
+        axios: { get: extras.axiosGet || (async url => ({ data: url.endsWith('/search_sales') ? vendas : pedidos })) },
         '../utils/logger': { log() {} },
-        '../utils/utils': { callPHP, getConnection: async () => { throw new Error('sem banco no teste'); } },
+        '../utils/utils': { callPHP, getConnection: extras.getConnection || (async () => { throw new Error('sem banco no teste'); }) },
     };
     vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
-        module, exports: module.exports, console, process: { env: {} }, setTimeout,
+        module, exports: module.exports, console, process: { env: extras.env || {} }, setTimeout,
         require: id => (Object.hasOwn(mocks, id) ? mocks[id] : realRequire(id)),
     }, { filename });
     return module.exports;
@@ -145,4 +145,98 @@ test('item e adicional excluídos da venda saem do sales e do _bi_sales', async 
     const ordem = sqls.map(q => q.sql).filter(q => q.includes('_bi_sales')).map(q => q.trim().split(' ')[0]);
     assert.deepEqual(ordem, ['DELETE', 'INSERT']);
     assert.equal(sqls.find(q => q.sql.includes('INSERT INTO _bi_sales')).params[0][0][2], 1);
+});
+
+test('recupera só os dias sem dado da janela, sem voltar para antes do cadastro', () => {
+    const worker = load([], async () => ({}));
+    const dias = (...args) => plain(worker.diasParaSincronizar(...args));
+
+    // Ontem sempre entra; dos 7 dias anteriores, só os que ficaram sem dado
+    assert.deepEqual(
+        dias(['2026-12-17'], '2026-12-17', 7, new Set(['2026-12-10', '2026-12-12', '2026-12-15'])),
+        ['2026-12-11', '2026-12-13', '2026-12-14', '2026-12-16', '2026-12-17']
+    );
+    // Loja cadastrada no dia 14 não busca dia anterior ao cadastro
+    assert.deepEqual(dias(['2026-12-17'], '2026-12-17', 7, new Set(), '2026-12-14'),
+        ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17']);
+    // Sem intervalo pedido: só as pendências até a véspera da referência
+    assert.deepEqual(dias([], '2026-12-18', 3, new Set(['2026-12-16'])), ['2026-12-15', '2026-12-17']);
+    // Sem recuperação: só o que foi pedido
+    assert.deepEqual(dias(['2026-12-17'], '2026-12-17', 0, new Set()), ['2026-12-17']);
+});
+
+test('503 da Saipos é tentado de novo; 401 não', async () => {
+    const erro = status => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status } });
+
+    let chamadas = 0;
+    const worker = load([], async () => ({ status: 'success', message: 'ok' }), [], {
+        env: { SAIPOS_ESPERAS_MS: '0,0,0' },
+        axiosGet: async () => {
+            chamadas++;
+            if (chamadas <= 2) throw erro(503);
+            return { data: [] };
+        },
+    });
+    const eventos = [];
+    await worker.ProcessStoreSaipos(conexao(eventos, { faturamento: 1, estoque: 0 }), 336, '2026-12-10', '2026-12-10', 'Loja');
+    assert.equal(chamadas, 3);
+    assert.deepEqual(eventos, ['commit']);
+
+    let chamadas401 = 0;
+    const semAcesso = load([], async () => ({}), [], {
+        env: { SAIPOS_ESPERAS_MS: '0,0,0' },
+        axiosGet: async () => { chamadas401++; throw erro(401); },
+    });
+    const eventos401 = [];
+    await assert.rejects(
+        semAcesso.ProcessStoreSaipos(conexao(eventos401, { faturamento: 1, estoque: 0 }), 336, '2026-12-10', '2026-12-10', 'Loja'),
+        /401/
+    );
+    assert.equal(chamadas401, 1);
+    assert.deepEqual(eventos401, ['rollback']);
+});
+
+test('a varredura recupera o dia perdido, segue nos outros dias e acusa a falha', async () => {
+    const erro503 = Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } });
+    const consultados = [];
+    const sqls = [];
+    const eventos = [];
+    const base = conexao(eventos, { faturamento: 1, estoque: 0 }, sqls);
+    const conn = {
+        ...base,
+        async execute(sql, params) {
+            if (sql.includes('FROM unit_integracoes ui')) {
+                return [[{ system_unit_id: 58, unit_name: 'Pacajus', custom_code: '58', cadastrada_em: '2026-12-14' }]];
+            }
+            if (sql.includes('FROM movimento_caixa')) return [[{ dia: '2026-12-15' }]];
+            if (sql.includes('FROM _bi_sales') && sql.includes('SELECT DISTINCT')) return [[]];
+            return base.execute(sql, params);
+        },
+        async end() {},
+    };
+    const worker = load([], async () => ({ status: 'success', message: 'ok' }), [], {
+        env: { SAIPOS_ESPERAS_MS: '0' },
+        getConnection: async () => conn,
+        axiosGet: async (url, { params }) => {
+            const dia = params.p_filter_date_start.slice(0, 10);
+            consultados.push(dia);
+            if (dia === '2026-12-14') throw erro503;
+            return { data: [] };
+        },
+    });
+
+    const res = plain(await worker.ProcessJobSaiposAll('2026-12-17', '2026-12-17', { recuperarDias: 7 }));
+    // Dia 15 já tinha dado; 14 (duas tentativas), 16 e 17 são consultados
+    assert.deepEqual(consultados, ['2026-12-14', '2026-12-14', '2026-12-16', '2026-12-17']);
+    assert.equal(res.diasSincronizados, 2);
+    assert.equal(res.processadas, 0);
+    assert.deepEqual(res.falhas.map(f => f.dia), ['2026-12-14']);
+    const marcouErro = sqls.filter(q => q.sql.includes("status = 'ERRO'"));
+    assert.equal(marcouErro.length, 1);
+    assert.match(marcouErro[0].params[0], /2026-12-14: .*503/);
+    // O erro é a última gravação de status: o dia que deu certo depois não o esconde
+    const ultimoStatus = sqls.filter(q => /SET status = '(ERRO|CONECTADA)'/.test(q.sql)).pop();
+    assert.match(ultimoStatus.sql, /'ERRO'/);
+
+    await assert.rejects(worker.ExecuteVarreduraSaipos('2026-12-17', '2026-12-17', { recuperarDias: 7 }), /1 dia\(s\) não sincronizado/);
 });
